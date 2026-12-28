@@ -1,3 +1,5 @@
+# Пример подключения для ASP.NET Core проекта.
+# Положите этот файл в .github/workflows/ai-review.yml, а чек-лист — в .github/review-instructions.md.
 name: ai-review
 
 on:
@@ -19,111 +21,23 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read        # checkout
-      pull-requests: write  # комментарий в PR
+      pull-requests: write  # комментарии в PR
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Get PR diff (three-dot, filtered)
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          git diff --no-color --no-ext-diff "origin/${BASE_REF}...${HEAD_SHA}" -- . \
-            ':(exclude,glob)**/*.lock' \
-            ':(exclude,glob)**/packages.lock.json' \
-            ':(exclude,glob)**/package-lock.json' \
-            ':(exclude,glob)**/dist/**' \
-            ':(exclude,glob)**/generated/**' \
-            ':(exclude,glob)**/bin/**' \
-            ':(exclude,glob)**/obj/**' \
-            ':(exclude,glob)**/Migrations/**' \
-            > diff.txt
-          echo "Изменённые файлы:"; git diff --stat "origin/${BASE_REF}...${HEAD_SHA}" | tail -n 30
-
-      - uses: actions/setup-python@v5
+      - uses: enfantrich3/Code-Review@v1
         with:
-          python-version: "3.12"
-
-      - name: Run review
-        env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-        run: |
-          python .github/scripts/ai_review.py \
-            --diff diff.txt \
-            --instructions .github/review-instructions.md \
-            --out review.md \
-            --json-out review.json \
-            --inline-out inline.json \
-          || printf '<!-- ai-review-bot -->\n## AI code review\n\nСкрипт ревью завершился с ошибкой, review пропущен.\n' > review.md
+          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          instructions: .github/review-instructions.md
+          context: RentalService/Models/*.cs
 
       - name: Upload review artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ai-review
-          path: |
-            review.md
-            review.json
-            inline.json
+          path: ${{ runner.temp }}/ai-review/
           if-no-files-found: ignore
-
-      - name: Post comment
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const body = fs.readFileSync('review.md', 'utf8');
-            const marker = '<!-- ai-review-bot -->';
-            const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
-            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
-            const prev = comments.find(c => c.user.type === 'Bot' && c.body.includes(marker));
-            if (prev) {
-              await github.rest.issues.updateComment({ owner, repo, comment_id: prev.id, body });
-            } else {
-              await github.rest.issues.createComment({ owner, repo, issue_number, body });
-            }
-
-      - name: Post inline comments
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            // комментарии на строках — дополнение к общему комментарию: их ошибка не роняет workflow
-            try {
-              const inline = fs.existsSync('inline.json') ? JSON.parse(fs.readFileSync('inline.json', 'utf8')) : [];
-              const marker = '<!-- ai-review-inline -->';
-              const { owner, repo } = context.repo;
-              const pull_number = context.issue.number;
-              const commit_id = context.payload.pull_request.head.sha;
-
-              // убираем свои комментарии на строках от прошлого запуска, чтобы не было дублей
-              const old = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number });
-              for (const c of old.filter(c => c.user.type === 'Bot' && c.body.includes(marker))) {
-                await github.rest.pulls.deleteReviewComment({ owner, repo, comment_id: c.id });
-              }
-              if (!inline.length) {
-                core.info('Нет замечаний для строк кода');
-                return;
-              }
-
-              const body = `AI-ревью: ${inline.length} замечаний на строках кода. Итоговая таблица — в общем комментарии.`;
-              try {
-                await github.rest.pulls.createReview({ owner, repo, pull_number, commit_id, event: 'COMMENT', body, comments: inline });
-              } catch (e) {
-                // если GitHub не принял пачку (например, одна строка вне diff) — публикуем по одному
-                core.warning(`createReview: ${e.message}; публикую комментарии по одному`);
-                for (const c of inline) {
-                  try {
-                    await github.rest.pulls.createReviewComment({ owner, repo, pull_number, commit_id, path: c.path, line: c.line, side: c.side, body: c.body });
-                  } catch (e2) {
-                    core.warning(`${c.path}:${c.line}: ${e2.message}`);
-                  }
-                }
-              }
-            } catch (e) {
-              core.warning(`Комментарии на строках не опубликованы: ${e.message}`);
-            }

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+diff.txt
+review.md
+review.json
+inline.json

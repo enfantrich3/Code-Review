@@ -1,0 +1,176 @@
+name: AI PR Review
+description: Ревью pull request'а моделью через OpenRouter по чек-листу проекта, с комментариями на строках кода.
+author: enfantrich3
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  openrouter-api-key:
+    description: Ключ OpenRouter (храните в secrets).
+    required: true
+  instructions:
+    description: Путь к чек-листу ревью (markdown) в репозитории.
+    default: .github/review-instructions.md
+  context:
+    description: Glob-шаблоны неизменённых файлов, которые отправляются модели для справки (через запятую), например "src/Models/*.cs".
+    default: ""
+  exclude:
+    description: Дополнительные glob-шаблоны файлов, которые не ревьюить (через запятую).
+    default: ""
+  agents:
+    description: Файл с общими конвенциями проекта (необязательный, если его нет — пропускается).
+    default: AGENTS.md
+  model:
+    description: Основная модель OpenRouter.
+    default: nvidia/nemotron-3.5-super-vl:free
+  fallback-model:
+    description: Резервная модель, если основная недоступна.
+    default: openrouter/free
+  max-lines:
+    description: Порог размера PR в изменённых строках; больше — ревью пропускается.
+    default: "800"
+  max-files:
+    description: Порог размера PR в файлах.
+    default: "25"
+  max-tokens:
+    description: Лимит длины ответа модели (вместе с размышлениями).
+    default: "64000"
+  timeout:
+    description: Таймаут запроса к модели, секунд.
+    default: "420"
+  inline-comments:
+    description: Публиковать замечания прямо на строках кода (true/false).
+    default: "true"
+  github-token:
+    description: Токен для публикации комментариев (нужно право pull-requests write).
+    default: ${{ github.token }}
+
+outputs:
+  review-json:
+    description: Путь к JSON с замечаниями.
+    value: ${{ runner.temp }}/ai-review/review.json
+
+runs:
+  using: composite
+  steps:
+    - name: Get PR diff
+      shell: bash
+      env:
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        OUT_DIR: ${{ runner.temp }}/ai-review
+      run: |
+        if [ -z "$BASE_REF" ]; then
+          echo "::error::Action работает только на событии pull_request"; exit 1
+        fi
+        if ! git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
+          git fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+        fi
+        mkdir -p "$OUT_DIR"
+        git diff --no-color --no-ext-diff "origin/${BASE_REF}...${HEAD_SHA}" -- . \
+          ':(exclude,glob)**/*.lock' \
+          ':(exclude,glob)**/packages.lock.json' \
+          ':(exclude,glob)**/package-lock.json' \
+          ':(exclude,glob)**/dist/**' \
+          ':(exclude,glob)**/generated/**' \
+          ':(exclude,glob)**/bin/**' \
+          ':(exclude,glob)**/obj/**' \
+          ':(exclude,glob)**/Migrations/**' \
+          > "$OUT_DIR/diff.txt"
+        echo "Изменённые файлы:"; git diff --stat "origin/${BASE_REF}...${HEAD_SHA}" | tail -n 30
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Run review
+      shell: bash
+      env:
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+        AI_REVIEW_MODEL: ${{ inputs.model }}
+        AI_REVIEW_FALLBACK_MODEL: ${{ inputs.fallback-model }}
+        AI_REVIEW_MAX_LINES: ${{ inputs.max-lines }}
+        AI_REVIEW_MAX_FILES: ${{ inputs.max-files }}
+        AI_REVIEW_MAX_TOKENS: ${{ inputs.max-tokens }}
+        AI_REVIEW_TIMEOUT: ${{ inputs.timeout }}
+        AI_REVIEW_CONTEXT: ${{ inputs.context }}
+        AI_REVIEW_EXCLUDE: ${{ inputs.exclude }}
+        INSTRUCTIONS: ${{ inputs.instructions }}
+        AGENTS: ${{ inputs.agents }}
+        OUT_DIR: ${{ runner.temp }}/ai-review
+      run: |
+        python "${{ github.action_path }}/ai_review.py" \
+          --diff "$OUT_DIR/diff.txt" \
+          --instructions "$INSTRUCTIONS" \
+          --agents "$AGENTS" \
+          --out "$OUT_DIR/review.md" \
+          --json-out "$OUT_DIR/review.json" \
+          --inline-out "$OUT_DIR/inline.json" \
+        || printf '<!-- ai-review-bot -->\n## AI code review\n\nСкрипт ревью завершился с ошибкой, review пропущен.\n' > "$OUT_DIR/review.md"
+
+    - name: Post summary comment
+      uses: actions/github-script@v7
+      env:
+        OUT_DIR: ${{ runner.temp }}/ai-review
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          const body = fs.readFileSync(`${process.env.OUT_DIR}/review.md`, 'utf8');
+          const marker = '<!-- ai-review-bot -->';
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+          const prev = comments.find(c => c.user.type === 'Bot' && c.body.includes(marker));
+          if (prev) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: prev.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Post inline comments
+      if: inputs.inline-comments == 'true'
+      uses: actions/github-script@v7
+      env:
+        OUT_DIR: ${{ runner.temp }}/ai-review
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          // комментарии на строках — дополнение к общему комментарию: их ошибка не роняет workflow
+          try {
+            const path = `${process.env.OUT_DIR}/inline.json`;
+            const inline = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : [];
+            const marker = '<!-- ai-review-inline -->';
+            const { owner, repo } = context.repo;
+            const pull_number = context.issue.number;
+            const commit_id = context.payload.pull_request.head.sha;
+
+            // убираем свои комментарии на строках от прошлого запуска, чтобы не было дублей
+            const old = await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number });
+            for (const c of old.filter(c => c.user.type === 'Bot' && c.body.includes(marker))) {
+              await github.rest.pulls.deleteReviewComment({ owner, repo, comment_id: c.id });
+            }
+            if (!inline.length) {
+              core.info('Нет замечаний для строк кода');
+              return;
+            }
+
+            const body = `AI-ревью: ${inline.length} замечаний на строках кода. Итоговая таблица — в общем комментарии.`;
+            try {
+              await github.rest.pulls.createReview({ owner, repo, pull_number, commit_id, event: 'COMMENT', body, comments: inline });
+            } catch (e) {
+              // если GitHub не принял пачку (например, одна строка вне diff) — публикуем по одному
+              core.warning(`createReview: ${e.message}; публикую комментарии по одному`);
+              for (const c of inline) {
+                try {
+                  await github.rest.pulls.createReviewComment({ owner, repo, pull_number, commit_id, path: c.path, line: c.line, side: c.side, body: c.body });
+                } catch (e2) {
+                  core.warning(`${c.path}:${c.line}: ${e2.message}`);
+                }
+              }
+            }
+          } catch (e) {
+            core.warning(`Комментарии на строках не опубликованы: ${e.message}`);
+          }
