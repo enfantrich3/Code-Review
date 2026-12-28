@@ -1,12 +1,14 @@
-"""Тесты ревью-скрипта без обращения к API: python -m unittest discover -s .github/scripts"""
+"""Тесты ревью-скрипта без обращения к API: python -m unittest discover -s tests"""
 
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-import ai_review as r
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ai_review as r  # noqa: E402
 
 SMALL_DIFF = """diff --git a/RentalService/Controllers/A.cs b/RentalService/Controllers/A.cs
 index 1..2 100644
@@ -118,6 +120,18 @@ class FallbackTests(Base):
 
 
 class ContextTests(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(r, "CONTEXT_GLOBS", ["RentalService/Models/*.cs"])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_no_context_by_default(self):
+        root = self.make_root()
+        files = r.parse_diff("diff --git a/a.cs b/a.cs\n+x\n")
+        with mock.patch.object(r, "CONTEXT_GLOBS", []):
+            self.assertEqual(r.load_context(root, files), {})
+
     def make_root(self):
         root = self.tmp / "repo"
         models = root / "RentalService" / "Models"

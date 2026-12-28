@@ -11,7 +11,9 @@
 
 Использование:
     python ai_review.py --diff diff.txt --instructions .github/review-instructions.md \
-        --out review.md [--json-out review.json]
+        --out review.md [--json-out review.json] [--inline-out inline.json]
+
+Настройки задаются переменными окружения AI_REVIEW_* (см. README).
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ MODEL = os.environ.get("AI_REVIEW_MODEL", "nvidia/nemotron-3.5-super-vl:free")
 # если основная модель недоступна: бесплатный роутер OpenRouter выбирает любую свободную модель
 FALLBACK_MODEL = os.environ.get("AI_REVIEW_FALLBACK_MODEL", "openrouter/free")
 
-# Порог размера diff (обоснование — в REPORT.md).
+# Порог размера diff: большие PR модель ревьюит плохо, их лучше разбивать.
 # Считаются только добавленные+удалённые строки в файлах, прошедших фильтр.
 MAX_CHANGED_LINES = int(os.environ.get("AI_REVIEW_MAX_LINES", "800"))
 MAX_FILES = int(os.environ.get("AI_REVIEW_MAX_FILES", "25"))
@@ -48,10 +50,11 @@ REQUEST_TIMEOUT_SEC = float(os.environ.get("AI_REVIEW_TIMEOUT", "420"))
 # с 16000 ответ обрезался. У nemotron-3.5-super максимум 131072.
 MAX_OUTPUT_TOKENS = int(os.environ.get("AI_REVIEW_MAX_TOKENS", "64000"))
 
-# Неизменённые файлы, которые отправляются модели для справки (описание моделей данных).
-# Без них модель не знает, например, что у User есть PasswordHash, и не видит утечку
-# при Include(r => r.Author). Это небольшая папка, а не весь репозиторий.
-CONTEXT_GLOBS = [g for g in os.environ.get("AI_REVIEW_CONTEXT", "RentalService/Models/*.cs").split(",") if g.strip()]
+# Неизменённые файлы, которые отправляются модели для справки (например, модели данных).
+# Без них модель не знает, какие поля есть у сущностей, и не видит, скажем, утечку
+# хэша пароля при возврате сущности с подгруженным пользователем.
+# Glob-шаблоны через запятую, относительно корня репозитория; по умолчанию пусто.
+CONTEXT_GLOBS = [g.strip() for g in os.environ.get("AI_REVIEW_CONTEXT", "").split(",") if g.strip()]
 MAX_CONTEXT_CHARS = int(os.environ.get("AI_REVIEW_MAX_CONTEXT_CHARS", "20000"))
 
 # Второй рубеж фильтрации (первый — pathspec в `git diff` в workflow).
@@ -67,7 +70,7 @@ IGNORED_PATTERNS = [
     "*.Designer.cs",
     "*.g.cs",
     "*.min.js", "*.min.css",
-]
+] + [p.strip() for p in os.environ.get("AI_REVIEW_EXCLUDE", "").split(",") if p.strip()]
 
 BINARY_EXTENSIONS = {
     ".dll", ".exe", ".pdb", ".so", ".dylib", ".bin",
@@ -180,7 +183,7 @@ def filter_files(files: list[FileDiff]) -> tuple[list[FileDiff], list[str]]:
 # Вызов модели
 # ---------------------------------------------------------------------------
 
-SYSTEM_TEMPLATE = """Ты — строгий code-reviewer pull request'ов проекта RentalService.
+SYSTEM_TEMPLATE = """Ты — строгий code-reviewer pull request'ов этого репозитория.
 Твоя задача — найти в diff нарушения правил из чек-листа ниже и вернуть их в JSON.
 
 Принципы:
@@ -211,7 +214,7 @@ def load_context(root: Path, files: list[FileDiff]) -> dict[str, str]:
     context: dict[str, str] = {}
     used = 0
     for pattern in CONTEXT_GLOBS:
-        for path in sorted(root.glob(pattern.strip())):
+        for path in sorted(root.glob(pattern)):
             rel = path.relative_to(root).as_posix()
             if rel in changed or rel in context or not path.is_file():
                 continue
